@@ -1,13 +1,17 @@
-name: Cron Job - Not Enriched
+name: Cron Job
 
 permissions:
   contents: write
 
 on:
   schedule:
-    # Monday (1) through Thursday (4); Friday, Saturday, and Sunday are never triggered
-    - cron: '30 2 * * 1-4'
+    # Trigger every day; the "Pick today's run days" step decides whether to actually run
+    - cron: '30 2 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: cron-job-pipeline
+  cancel-in-progress: false
 
 jobs:
   trigger-pipeline:
@@ -23,32 +27,34 @@ jobs:
           python3 - <<'PY'
           import random, datetime, os
 
-          now = datetime.datetime.utcnow()
+          RUNS_PER_WEEK = 4
 
-          # Week runs Monday..Thursday (Friday, Saturday, Sunday excluded).
-          # Shift forward one day so the week remains consistent.
-          shifted = now + datetime.timedelta(days=1)
-          iso_year, iso_week, _ = shifted.isocalendar()
+          now = datetime.datetime.now(datetime.timezone.utc)
+          today_date = now.date()
 
-          # Today's day in a Sunday-first scheme: Sun=0, Mon=1, ... Sat=6
-          today = (now.weekday() + 1) % 7
+          # ISO week (Mon-Sun); Monday=0 ... Sunday=6
+          iso_year, iso_week, _ = now.isocalendar()
+          today = now.weekday()
 
-          # Seed is stable for the whole week,
-          # so the same 4 days are chosen no matter which day the workflow runs on.
+          names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+          # Random 4 days, stable for the whole week (same seed every day of the week)
           random.seed(f"{iso_year}-W{iso_week}")
-          eligible = [1, 2, 3, 4]  # Monday..Thursday
-          chosen_days = sorted(random.sample(eligible, 4))
+          chosen_days = sorted(random.sample(range(7), RUNS_PER_WEEK))
+          chosen_names = [names[d] for d in chosen_days]
 
           run_today = today in chosen_days
 
-          names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-          chosen_names = [names[d] for d in chosen_days]
+          today_label = f"{today_date.isoformat()} {names[today]}"
 
-          print(f"Week: {iso_year}-W{iso_week}, today={names[today]}, chosen={chosen_names}, run_today={run_today}")
+          print(f"Week: {iso_week} ({iso_year}), today={names[today]}, chosen={chosen_names}, run_today={run_today}")
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f"run_today={'true' if run_today else 'false'}\n")
-              f.write(f"chosen_days={chosen_names}\n")
+              f.write(f"week_num={iso_week}\n")
+              f.write(f"year={iso_year}\n")
+              f.write(f"today_label={today_label}\n")
+              f.write(f"chosen_days={', '.join(chosen_names)}\n")
           PY
 
       - name: Login to Docker Hub
@@ -99,17 +105,25 @@ jobs:
             -H "accept: application/json" \
             -H "x-api-key: ${{ secrets.PIPELINE_TRIGGER_API_KEY }}"
 
-      - name: Stream container logs (live until done or 15 min timeout)
+      - name: Stream container logs (live until done)
         if: steps.pick.outputs.run_today == 'true'
+        timeout-minutes: 25
         run: |
+          SUCCESS=false
           while IFS= read -r line; do
             echo "$line"
             if echo "$line" | grep -q "Pipeline execution completed successfully"; then
+              SUCCESS=true
               echo "Success detected — waiting 5 minutes for final logs"
               sleep 300
               break
             fi
-          done < <(docker logs -f fundscreener-cron 2>&1) || true
+          done < <(docker logs -f fundscreener-cron 2>&1)
+
+          if [ "$SUCCESS" != "true" ]; then
+            echo "Pipeline did not report success"
+            exit 1
+          fi
 
       - name: Cleanup container
         if: always() && steps.pick.outputs.run_today == 'true'
@@ -117,21 +131,33 @@ jobs:
           docker stop fundscreener-cron || true
           docker rm fundscreener-cron || true
 
+      # Runs only on selected days. Other days write nothing and push nothing.
       - name: Record run and push
-        if: always()
+        if: always() && steps.pick.outputs.run_today == 'true'
+        env:
+          WEEK_NUM: ${{ steps.pick.outputs.week_num }}
+          YEAR: ${{ steps.pick.outputs.year }}
+          TODAY: ${{ steps.pick.outputs.today_label }}
+          DAYS: ${{ steps.pick.outputs.chosen_days }}
+          STATUS: ${{ job.status }}
         run: |
+          LOG=".github/logs/logs"
           mkdir -p .github/logs
-          if [ "${{ steps.pick.outputs.run_today }}" = "true" ]; then
-            echo "$(date -u +'%Y-%m-%d %H:%M:%S UTC') - not-enriched pipeline - ${{ job.status }} - chosen_days=${{ steps.pick.outputs.chosen_days }}" >> .github/logs/logs
-          else
-            echo "$(date -u +'%Y-%m-%d %H:%M:%S UTC') - not-enriched pipeline - skipped (not a selected day) - chosen_days=${{ steps.pick.outputs.chosen_days }}" >> .github/logs/logs
+          touch "$LOG"
+
+          # Week header, written once before the first line of the week
+          if ! grep -qF "Week ${WEEK_NUM} (${YEAR}):" "$LOG"; then
+            [ -s "$LOG" ] && echo "" >> "$LOG"
+            echo "==== Week ${WEEK_NUM} (${YEAR}): ${DAYS} ====" >> "$LOG"
           fi
+
+          echo "${TODAY} | ${STATUS}" >> "$LOG"
 
           git config user.name "deep-div"
           git config user.email "div20023041@gmail.com"
 
-          git add .github/logs/logs
-          git commit -m "Log not-enriched pipeline run (${{ job.status }})"
+          git add "$LOG"
+          git commit -m "Log pipeline run: ${TODAY} (${STATUS})" || echo "Nothing to commit"
 
           git pull --rebase origin ${{ github.ref_name }}
           git push origin HEAD:${{ github.ref_name }}
