@@ -5,7 +5,8 @@ permissions:
 
 on:
   schedule:
-    # Trigger every day; the "Pick today's run days" step decides whether to actually run
+    # Trigger every day at 02:30 UTC (8:00 AM IST).
+    # Sunday = planning day, Mon-Sat = run or skip based on the weekly plan.
     - cron: '30 2 * * *'
   workflow_dispatch:
 
@@ -31,26 +32,28 @@ jobs:
 
           now = datetime.datetime.now(datetime.timezone.utc)
           today_date = now.date()
-
-          # ISO week (Mon-Sun); Monday=0 ... Sunday=6
-          iso_year, iso_week, _ = now.isocalendar()
-          today = now.weekday()
-
+          today = now.weekday()   # Mon=0 ... Sun=6
           names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-          # Random 4 days, stable for the whole week (same seed every day of the week)
-          random.seed(f"{iso_year}-W{iso_week}")
-          chosen_days = sorted(random.sample(range(7), RUNS_PER_WEEK))
+          is_plan_day = (today == 6)
+
+          # On Sunday, plan for the NEXT week; Mon-Sat use the current week.
+          plan_date = today_date + datetime.timedelta(days=1) if is_plan_day else today_date
+          iso_year, iso_week, _ = plan_date.isocalendar()
+
+          # Pick 4 of Mon-Sat (0-5). Same seed all week => same result every day.
+          rng = random.Random(f"{iso_year}-W{iso_week}")
+          chosen_days = sorted(rng.sample(range(6), RUNS_PER_WEEK))
           chosen_names = [names[d] for d in chosen_days]
 
-          run_today = today in chosen_days
-
+          run_today = (not is_plan_day) and (today in chosen_days)
           today_label = f"{today_date.isoformat()} {names[today]}"
 
-          print(f"Week: {iso_week} ({iso_year}), today={names[today]}, chosen={chosen_names}, run_today={run_today}")
+          print(f"Plan week {iso_week} ({iso_year}), today={names[today]}, chosen={chosen_names}, run_today={run_today}, plan_day={is_plan_day}")
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f"run_today={'true' if run_today else 'false'}\n")
+              f.write(f"plan_day={'true' if is_plan_day else 'false'}\n")
               f.write(f"week_num={iso_week}\n")
               f.write(f"year={iso_year}\n")
               f.write(f"today_label={today_label}\n")
@@ -131,33 +134,49 @@ jobs:
           docker stop fundscreener-cron || true
           docker rm fundscreener-cron || true
 
-      # Runs only on selected days. Other days write nothing and push nothing.
+      # Runs EVERY day: logs the real status on run days, SKIPPED otherwise, and pushes.
       - name: Record run and push
-        if: always() && steps.pick.outputs.run_today == 'true'
+        if: always()
         env:
           WEEK_NUM: ${{ steps.pick.outputs.week_num }}
           YEAR: ${{ steps.pick.outputs.year }}
           TODAY: ${{ steps.pick.outputs.today_label }}
           DAYS: ${{ steps.pick.outputs.chosen_days }}
-          STATUS: ${{ job.status }}
+          RUN_TODAY: ${{ steps.pick.outputs.run_today }}
+          PLAN_DAY: ${{ steps.pick.outputs.plan_day }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           LOG=".github/logs/logs"
           mkdir -p .github/logs
           touch "$LOG"
 
-          # Week header, written once before the first line of the week
-          if ! grep -qF "Week ${WEEK_NUM} (${YEAR}):" "$LOG"; then
-            [ -s "$LOG" ] && echo "" >> "$LOG"
-            echo "==== Week ${WEEK_NUM} (${YEAR}): ${DAYS} ====" >> "$LOG"
+          if [ "$RUN_TODAY" = "true" ]; then
+            RESULT=$(echo "$JOB_STATUS" | tr '[:lower:]' '[:upper:]')
+          else
+            RESULT="SKIPPED"
           fi
 
-          echo "${TODAY} | ${STATUS}" >> "$LOG"
+          write_header() {
+            if ! grep -qF "Week ${WEEK_NUM} (${YEAR}):" "$LOG"; then
+              [ -s "$LOG" ] && echo "" >> "$LOG"
+              echo "==== Week ${WEEK_NUM} (${YEAR}): ${DAYS} ====" >> "$LOG"
+            fi
+          }
+
+          if [ "$PLAN_DAY" = "true" ]; then
+            # Sunday line closes the old week, then the new week's plan header follows
+            echo "${TODAY} | ${RESULT}" >> "$LOG"
+            write_header
+          else
+            write_header
+            echo "${TODAY} | ${RESULT}" >> "$LOG"
+          fi
 
           git config user.name "deep-div"
           git config user.email "div20023041@gmail.com"
 
           git add "$LOG"
-          git commit -m "Log pipeline run: ${TODAY} (${STATUS})" || echo "Nothing to commit"
+          git commit -m "Log pipeline: ${TODAY} (${RESULT})" || echo "Nothing to commit"
 
           git pull --rebase origin ${{ github.ref_name }}
           git push origin HEAD:${{ github.ref_name }}
