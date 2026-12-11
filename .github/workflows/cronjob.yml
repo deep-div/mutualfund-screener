@@ -5,9 +5,9 @@ permissions:
 
 on:
   schedule:
-    # Trigger every day at 02:30 UTC (8:00 AM IST).
-    # Sunday = planning day, Mon-Sat = run or skip based on the weekly plan.
-    - cron: '30 2 * * *'
+    - cron: '27 2 * * *'    # 07:57 AM IST
+    - cron: '27 6 * * *'    # 11:57 AM IST (backup 1)
+    - cron: '27 10 * * *'   # 03:57 PM IST (backup 2)
   workflow_dispatch:
 
 concurrency:
@@ -37,23 +37,40 @@ jobs:
 
           is_plan_day = (today == 6)
 
-          # On Sunday, plan for the NEXT week; Mon-Sat use the current week.
+          # Sunday plans next week, Mon-Sat use current week
           plan_date = today_date + datetime.timedelta(days=1) if is_plan_day else today_date
           iso_year, iso_week, _ = plan_date.isocalendar()
 
-          # Pick 4 of Mon-Sat (0-5). Same seed all week => same result every day.
+          # Same seed all week = same days every time
           rng = random.Random(f"{iso_year}-W{iso_week}")
           chosen_days = sorted(rng.sample(range(6), RUNS_PER_WEEK))
           chosen_names = [names[d] for d in chosen_days]
 
-          run_today = (not is_plan_day) and (today in chosen_days)
+          # ok: check if today is already logged as SUCCESS or SKIPPED
+          already_done = False
+          log_path = ".github/logs/logs"
+          if os.path.exists(log_path):
+              with open(log_path) as lf:
+                  for line in lf:
+                      if line.startswith(today_date.isoformat()):
+                          result = line.split("|")[-1].strip()
+                          if result in ("SUCCESS", "SKIPPED"):
+                              already_done = True
+
+          # ok: manual run always goes through
+          if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+              already_done = False
+
+          # ok: run only if chosen day and not already done
+          run_today = (not is_plan_day) and (today in chosen_days) and (not already_done)
           today_label = f"{today_date.isoformat()} {names[today]}"
 
-          print(f"Plan week {iso_week} ({iso_year}), today={names[today]}, chosen={chosen_names}, run_today={run_today}, plan_day={is_plan_day}")
+          print(f"Plan week {iso_week} ({iso_year}), today={names[today]}, chosen={chosen_names}, run_today={run_today}, plan_day={is_plan_day}, already_done={already_done}")
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f"run_today={'true' if run_today else 'false'}\n")
               f.write(f"plan_day={'true' if is_plan_day else 'false'}\n")
+              f.write(f"already_done={'true' if already_done else 'false'}\n")  # ok
               f.write(f"week_num={iso_week}\n")
               f.write(f"year={iso_year}\n")
               f.write(f"today_label={today_label}\n")
@@ -117,7 +134,7 @@ jobs:
             echo "$line"
             if echo "$line" | grep -q "Pipeline execution completed successfully"; then
               SUCCESS=true
-              echo "Success detected — waiting 5 minutes for final logs"
+              echo "Success detected - waiting 5 minutes for final logs"
               sleep 300
               break
             fi
@@ -134,9 +151,9 @@ jobs:
           docker stop fundscreener-cron || true
           docker rm fundscreener-cron || true
 
-      # Runs EVERY day: logs the real status on run days, SKIPPED otherwise, and pushes.
+      # ok: skipped completely if today is already logged
       - name: Record run and push
-        if: always()
+        if: always() && steps.pick.outputs.already_done != 'true'
         env:
           WEEK_NUM: ${{ steps.pick.outputs.week_num }}
           YEAR: ${{ steps.pick.outputs.year }}
@@ -150,12 +167,14 @@ jobs:
           mkdir -p .github/logs
           touch "$LOG"
 
+          # ok: real result on run days, SKIPPED otherwise
           if [ "$RUN_TODAY" = "true" ]; then
             RESULT=$(echo "$JOB_STATUS" | tr '[:lower:]' '[:upper:]')
           else
             RESULT="SKIPPED"
           fi
 
+          # ok: add week header only once
           write_header() {
             if ! grep -qF "Week ${WEEK_NUM} (${YEAR}):" "$LOG"; then
               [ -s "$LOG" ] && echo "" >> "$LOG"
@@ -163,8 +182,8 @@ jobs:
             fi
           }
 
+          # ok: Sunday closes old week, then new header
           if [ "$PLAN_DAY" = "true" ]; then
-            # Sunday line closes the old week, then the new week's plan header follows
             echo "${TODAY} | ${RESULT}" >> "$LOG"
             write_header
           else
