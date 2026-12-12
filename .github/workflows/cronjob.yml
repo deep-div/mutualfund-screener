@@ -5,9 +5,7 @@ permissions:
 
 on:
   schedule:
-    - cron: '27 2 * * *'    # 07:57 AM IST
-    - cron: '27 6 * * *'    # 11:57 AM IST (backup 1)
-    - cron: '27 10 * * *'   # 03:57 PM IST (backup 2)
+    - cron: '27 2 * * 0-4'
   workflow_dispatch:
 
 concurrency:
@@ -22,74 +20,16 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Pick today's run days
-        id: pick
-        run: |
-          python3 - <<'PY'
-          import random, datetime, os
-
-          RUNS_PER_WEEK = 4
-
-          now = datetime.datetime.now(datetime.timezone.utc)
-          today_date = now.date()
-          today = now.weekday()   # Mon=0 ... Sun=6
-          names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-
-          is_plan_day = (today == 6)
-
-          # Sunday plans next week, Mon-Sat use current week
-          plan_date = today_date + datetime.timedelta(days=1) if is_plan_day else today_date
-          iso_year, iso_week, _ = plan_date.isocalendar()
-
-          # Same seed all week = same days every time
-          rng = random.Random(f"{iso_year}-W{iso_week}")
-          chosen_days = sorted(rng.sample(range(6), RUNS_PER_WEEK))
-          chosen_names = [names[d] for d in chosen_days]
-
-          # ok: check if today is already logged as SUCCESS or SKIPPED
-          already_done = False
-          log_path = ".github/logs/logs"
-          if os.path.exists(log_path):
-              with open(log_path) as lf:
-                  for line in lf:
-                      if line.startswith(today_date.isoformat()):
-                          result = line.split("|")[-1].strip()
-                          if result in ("SUCCESS", "SKIPPED"):
-                              already_done = True
-
-          # ok: manual run always goes through
-          if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-              already_done = False
-
-          # ok: run only if chosen day and not already done
-          run_today = (not is_plan_day) and (today in chosen_days) and (not already_done)
-          today_label = f"{today_date.isoformat()} {names[today]}"
-
-          print(f"Plan week {iso_week} ({iso_year}), today={names[today]}, chosen={chosen_names}, run_today={run_today}, plan_day={is_plan_day}, already_done={already_done}")
-
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f"run_today={'true' if run_today else 'false'}\n")
-              f.write(f"plan_day={'true' if is_plan_day else 'false'}\n")
-              f.write(f"already_done={'true' if already_done else 'false'}\n")  # ok
-              f.write(f"week_num={iso_week}\n")
-              f.write(f"year={iso_year}\n")
-              f.write(f"today_label={today_label}\n")
-              f.write(f"chosen_days={', '.join(chosen_names)}\n")
-          PY
-
       - name: Login to Docker Hub
-        if: steps.pick.outputs.run_today == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
 
       - name: Pull Docker image
-        if: steps.pick.outputs.run_today == 'true'
         run: docker pull ${{ secrets.DOCKERHUB_USERNAME }}/mutualfund-screener:latest
 
       - name: Start container
-        if: steps.pick.outputs.run_today == 'true'
         run: |
           docker run -d --name fundscreener-cron -p 80:80 \
             --env ENVIRONMENT="prod" \
@@ -104,7 +44,6 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/mutualfund-screener:latest
 
       - name: Wait for service
-        if: steps.pick.outputs.run_today == 'true'
         run: |
           for i in $(seq 1 60); do
             if curl --silent --fail http://localhost/health > /dev/null 2>&1; then
@@ -119,14 +58,12 @@ jobs:
           exit 1
 
       - name: Trigger pipeline
-        if: steps.pick.outputs.run_today == 'true'
         run: |
           curl --fail --show-error --silent -X POST "http://localhost/api/v1/pipeline/trigger" \
             -H "accept: application/json" \
             -H "x-api-key: ${{ secrets.PIPELINE_TRIGGER_API_KEY }}"
 
       - name: Stream container logs (live until done)
-        if: steps.pick.outputs.run_today == 'true'
         timeout-minutes: 25
         run: |
           SUCCESS=false
@@ -146,50 +83,33 @@ jobs:
           fi
 
       - name: Cleanup container
-        if: always() && steps.pick.outputs.run_today == 'true'
+        if: always()
         run: |
           docker stop fundscreener-cron || true
           docker rm fundscreener-cron || true
 
-      # ok: skipped completely if today is already logged
       - name: Record run and push
-        if: always() && steps.pick.outputs.already_done != 'true'
+        if: always()
         env:
-          WEEK_NUM: ${{ steps.pick.outputs.week_num }}
-          YEAR: ${{ steps.pick.outputs.year }}
-          TODAY: ${{ steps.pick.outputs.today_label }}
-          DAYS: ${{ steps.pick.outputs.chosen_days }}
-          RUN_TODAY: ${{ steps.pick.outputs.run_today }}
-          PLAN_DAY: ${{ steps.pick.outputs.plan_day }}
           JOB_STATUS: ${{ job.status }}
         run: |
           LOG=".github/logs/logs"
           mkdir -p .github/logs
           touch "$LOG"
 
-          # ok: real result on run days, SKIPPED otherwise
-          if [ "$RUN_TODAY" = "true" ]; then
-            RESULT=$(echo "$JOB_STATUS" | tr '[:lower:]' '[:upper:]')
-          else
-            RESULT="SKIPPED"
+          TODAY=$(TZ=Asia/Kolkata date '+%Y-%m-%d %a')
+          WEEK_NUM=$(TZ=Asia/Kolkata date '+%V')
+          YEAR=$(TZ=Asia/Kolkata date '+%G')
+          DAYS="Sun, Mon, Tue, Wed, Thu"
+
+          RESULT=$(echo "$JOB_STATUS" | tr '[:lower:]' '[:upper:]')
+
+          if ! grep -qF "Week ${WEEK_NUM} (${YEAR}):" "$LOG"; then
+            [ -s "$LOG" ] && echo "" >> "$LOG"
+            echo "==== Week ${WEEK_NUM} (${YEAR}): ${DAYS} ====" >> "$LOG"
           fi
 
-          # ok: add week header only once
-          write_header() {
-            if ! grep -qF "Week ${WEEK_NUM} (${YEAR}):" "$LOG"; then
-              [ -s "$LOG" ] && echo "" >> "$LOG"
-              echo "==== Week ${WEEK_NUM} (${YEAR}): ${DAYS} ====" >> "$LOG"
-            fi
-          }
-
-          # ok: Sunday closes old week, then new header
-          if [ "$PLAN_DAY" = "true" ]; then
-            echo "${TODAY} | ${RESULT}" >> "$LOG"
-            write_header
-          else
-            write_header
-            echo "${TODAY} | ${RESULT}" >> "$LOG"
-          fi
+          echo "${TODAY} | ${RESULT}" >> "$LOG"
 
           git config user.name "deep-div"
           git config user.email "div20023041@gmail.com"
