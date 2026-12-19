@@ -1,4 +1,4 @@
-# Mutual Fund Screener
+# Mutual Fund Screener 
 
 A full-stack mutual fund screening and analytics platform.
 
